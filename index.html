@@ -1,0 +1,855 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Retro Plummet - Free HTML5 Game</title>
+<meta name="description" content="Play Retro Plummet - Bounce to change gravity direction and escape falling hazards in vintage pixel art.">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Retro Plummet - Free HTML5 Game">
+<meta property="og:description" content="Flip lanes to dodge hazards and survive as long as possible in this retro arcade game.">
+<meta property="og:url" content="https://balinti.github.io/retro-plummet/">
+<meta property="og:image" content="https://balinti.github.io/retro-plummet/og-image.png">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Retro Plummet - Free HTML5 Game">
+<meta name="twitter:description" content="Flip lanes to dodge hazards and survive as long as possible in this retro arcade game.">
+<meta name="twitter:image" content="https://balinti.github.io/retro-plummet/og-image.png">
+<meta name="theme-color" content="#0a0a1a">
+<script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  body{
+    background:#0a0a1a;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    justify-content:center;
+    min-height:100vh;
+    font-family:'Courier New',monospace;
+    overflow:hidden;
+    touch-action:none;
+  }
+  #game-wrapper{
+    position:relative;
+    width:min(420px,100vw);
+    height:min(750px,100vh);
+    display:flex;
+    align-items:center;
+    justify-content:center;
+  }
+  #gameCanvas{
+    display:block;
+    image-rendering:pixelated;
+    cursor:pointer;
+  }
+  #how-to-play{
+    position:absolute;
+    bottom:-40px;
+    left:0;right:0;
+    text-align:center;
+    color:#444;
+    font-size:11px;
+    font-family:'Courier New',monospace;
+    line-height:1.5;
+    pointer-events:none;
+  }
+</style>
+</head>
+<body>
+<div id="game-wrapper">
+  <canvas id="gameCanvas"></canvas>
+  <p id="how-to-play">Tap or press Space/Enter to flip lanes. Dodge hazards and score combos!</p>
+</div>
+
+<script>
+(function(){
+"use strict";
+
+// ── Constants ──────────────────────────────────────────────────────────────
+const DESIGN_W = 420;
+const DESIGN_H = 750;
+const GAME_URL = "https://balinti.github.io/retro-plummet/";
+
+// Corridor layout
+const CORRIDOR_TOP    = 120;   // y of top wall (design px)
+const CORRIDOR_BOTTOM = 630;   // y of bottom wall
+const CORRIDOR_H      = CORRIDOR_BOTTOM - CORRIDOR_TOP; // 510
+const LANE_H          = CORRIDOR_H / 2;                 // 255 per lane
+
+// Lane centers
+const CEILING_LANE_Y = CORRIDOR_TOP + LANE_H / 2;       // upper lane center
+const FLOOR_LANE_Y   = CORRIDOR_BOTTOM - LANE_H / 2;    // lower lane center
+
+// Player
+const PLAYER_X    = 90;
+const PLAYER_W    = 28;
+const PLAYER_H    = 44;
+const SNAP_SPEED  = 18; // px/frame at 60fps for snap animation
+
+// Obstacle
+const OBS_W_GATE  = 22;
+const OBS_H_GATE  = LANE_H - 10;
+const OBS_W_SWEEP = 34;
+const OBS_H_SWEEP = LANE_H - 6;
+const WARN_FRAMES = 45;  // warning flash before obstacle enters
+
+// ── Canvas setup ──────────────────────────────────────────────────────────
+const canvas = document.getElementById("gameCanvas");
+const ctx    = canvas.getContext("2d");
+const wrapper = document.getElementById("game-wrapper");
+
+let DPR = window.devicePixelRatio || 1;
+let scale = 1;
+
+function resize(){
+  const ww = wrapper.clientWidth;
+  const wh = wrapper.clientHeight;
+  scale = Math.min(ww / DESIGN_W, wh / DESIGN_H);
+  DPR = window.devicePixelRatio || 1;
+  const cssW = DESIGN_W * scale;
+  const cssH = DESIGN_H * scale;
+  canvas.style.width  = cssW + "px";
+  canvas.style.height = cssH + "px";
+  canvas.width  = cssW * DPR;
+  canvas.height = cssH * DPR;
+  ctx.setTransform(scale * DPR, 0, 0, scale * DPR, 0, 0);
+}
+resize();
+window.addEventListener("resize", resize);
+
+// ── State ──────────────────────────────────────────────────────────────────
+const STATE = { START:0, PLAYING:1, GAMEOVER:2 };
+let state = STATE.START;
+
+// High score
+let highScore = parseInt(localStorage.getItem("retroPlummet_hs") || "0");
+
+// ── Game variables ─────────────────────────────────────────────────────────
+let score, displayScore, streak, multiplier;
+let elapsedFrames;
+let hue; // background hue cycling
+let shakeFrames, shakeMag;
+let player, obstacles, particles;
+let lastObstacleX;
+let pendingWarnings; // [{x, lane, type, timer, obsTemplate}]
+let spawnCooldown;
+let comboFlashTimer;
+let nearMissActive; // track near-miss window per obstacle
+let cleanPassTimer;  // frames since last flip (for "clean" bonus)
+let gameoverDelay;
+
+function initGame(){
+  score        = 0;
+  displayScore = 0;
+  streak       = 0;
+  multiplier   = 1;
+  elapsedFrames= 0;
+  hue          = 200;
+  shakeFrames  = 0;
+  shakeMag     = 0;
+  lastObstacleX = DESIGN_W;
+  pendingWarnings = [];
+  spawnCooldown   = 60;
+  comboFlashTimer = 0;
+  cleanPassTimer  = 999;
+  gameoverDelay   = 0;
+  particles       = [];
+  obstacles       = [];
+
+  player = {
+    x: PLAYER_X,
+    y: FLOOR_LANE_Y,      // start in floor lane
+    lane: 1,              // 0=ceiling, 1=floor
+    targetY: FLOOR_LANE_Y,
+    vy: 0,
+    w: PLAYER_W,
+    h: PLAYER_H,
+    flipAnim: 0,          // 0..1
+    alive: true,
+    flashing: 0,
+  };
+}
+
+// ── Difficulty ─────────────────────────────────────────────────────────────
+function getDiff(){
+  const sec = elapsedFrames / 60;
+  if(sec < 10)  return { speed:2.8, minGap:320, sweepers:false, doubleGate:false };
+  if(sec < 25)  return { speed:3.4, minGap:280, sweepers:false, doubleGate:true  };
+  if(sec < 45)  return { speed:4.1, minGap:240, sweepers:true,  doubleGate:true  };
+  return             { speed:5.0 + Math.min((sec-45)*0.03,1.5), minGap:200, sweepers:true, doubleGate:true };
+}
+
+// ── Obstacle spawning ──────────────────────────────────────────────────────
+function spawnWarning(lane, type){
+  // Warn at right edge
+  pendingWarnings.push({
+    lane,
+    type,       // "gate" | "sweep"
+    timer: WARN_FRAMES,
+    fired: false,
+  });
+}
+
+function trySpawn(){
+  const diff = getDiff();
+  if(spawnCooldown > 0){ spawnCooldown--; return; }
+  // Check gap from last obstacle
+  let rightmost = 0;
+  for(let o of obstacles) rightmost = Math.max(rightmost, o.x);
+  if(rightmost > DESIGN_W - diff.minGap) return;
+
+  const sec = elapsedFrames / 60;
+  // Choose type
+  let type = "gate";
+  if(diff.sweepers && Math.random() < 0.3) type = "sweep";
+
+  // Choose blocked lane (0=ceiling blocked, 1=floor blocked)
+  const blockedLane = Math.random() < 0.5 ? 0 : 1;
+
+  spawnWarning(blockedLane, type);
+
+  // Double gate?
+  if(diff.doubleGate && type === "gate" && Math.random() < 0.35){
+    setTimeout(()=>{ // queue a second gate shortly after
+      pendingWarnings.push({ lane: 1-blockedLane, type:"gate", timer:WARN_FRAMES, fired:false, offsetX:100 });
+    },0);
+  }
+
+  spawnCooldown = Math.max(30, 90 - score*0.5);
+}
+
+function processWarnings(){
+  const diff = getDiff();
+  for(let i = pendingWarnings.length-1; i>=0; i--){
+    const w = pendingWarnings[i];
+    w.timer--;
+    if(w.timer <= 0 && !w.fired){
+      w.fired = true;
+      const isGate = w.type === "gate";
+      const ow = isGate ? OBS_W_GATE : OBS_W_SWEEP;
+      const oh = isGate ? OBS_H_GATE : OBS_H_SWEEP;
+      const laneY = w.lane===0 ? CEILING_LANE_Y : FLOOR_LANE_Y;
+      obstacles.push({
+        x: DESIGN_W + ow,
+        y: laneY,
+        w: ow,
+        h: oh,
+        lane: w.lane,
+        type: w.type,
+        speed: diff.speed,
+        passed: false,
+        nearMissed: false,
+        hue: hue,
+      });
+      pendingWarnings.splice(i,1);
+    }
+  }
+}
+
+// ── Particles ──────────────────────────────────────────────────────────────
+function spawnParticles(x, y, count, hue, speed, life){
+  for(let i=0;i<count;i++){
+    const angle = Math.random()*Math.PI*2;
+    const spd   = speed*(0.4+Math.random()*0.6);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle)*spd,
+      vy: Math.sin(angle)*spd,
+      life: life*(0.7+Math.random()*0.3),
+      maxLife: life,
+      hue: hue + (Math.random()-0.5)*30,
+      r: 2+Math.random()*3,
+    });
+  }
+}
+
+function updateParticles(){
+  for(let i=particles.length-1;i>=0;i--){
+    const p = particles[i];
+    p.x  += p.vx;
+    p.y  += p.vy;
+    p.vy += 0.12;
+    p.vx *= 0.97;
+    p.life--;
+    if(p.life<=0) particles.splice(i,1);
+  }
+}
+
+function drawParticles(){
+  for(const p of particles){
+    const alpha = p.life/p.maxLife;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = `hsl(${p.hue},100%,65%)`;
+    ctx.beginPath();
+    ctx.arc(p.x,p.y,p.r,0,Math.PI*2);
+    ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ── Score helpers ──────────────────────────────────────────────────────────
+function addScore(pts, label, x, y){
+  score += pts * multiplier;
+  comboFlashTimer = 40;
+  // Popup particle burst
+  spawnParticles(x, y, 8, hue, 3, 30);
+}
+
+function updateMultiplier(){
+  multiplier = Math.min(1 + Math.floor(streak/5), 6);
+}
+
+// ── Flip ───────────────────────────────────────────────────────────────────
+function flip(){
+  if(!player.alive) return;
+  player.lane = 1 - player.lane;
+  player.targetY = player.lane===0 ? CEILING_LANE_Y : FLOOR_LANE_Y;
+  player.flipAnim = 0;
+  cleanPassTimer = 0;
+  // Particles on flip
+  spawnParticles(player.x, player.y, 12, hue+60, 4, 25);
+  // Small shake
+  shakeFrames = 4; shakeMag = 2;
+}
+
+// ── AABB collision ─────────────────────────────────────────────────────────
+function aabb(ax,ay,aw,ah, bx,by,bw,bh){
+  return ax-aw/2 < bx+bw/2 && ax+aw/2 > bx-bw/2 &&
+         ay-ah/2 < by+bh/2 && ay+ah/2 > by-bh/2;
+}
+
+// ── Main loop ──────────────────────────────────────────────────────────────
+let lastTime = 0;
+function loop(ts){
+  requestAnimationFrame(loop);
+  const dt = Math.min((ts - lastTime)/16.67, 3);
+  lastTime = ts;
+
+  update(dt);
+  draw();
+}
+
+function update(dt){
+  if(state !== STATE.PLAYING) return;
+
+  elapsedFrames++;
+  cleanPassTimer++;
+  hue = (hue + 0.04*(multiplier)) % 360;
+
+  // Scroll display score toward actual
+  displayScore += (score - displayScore) * 0.12;
+
+  // Player snap animation
+  const dy = player.targetY - player.y;
+  if(Math.abs(dy) > 0.5){
+    player.y += dy * 0.22;
+  } else {
+    player.y = player.targetY;
+  }
+
+  // Shake
+  if(shakeFrames > 0) shakeFrames--;
+
+  // Spawn
+  trySpawn();
+  processWarnings();
+
+  // Move obstacles
+  const diff = getDiff();
+  for(let i = obstacles.length-1; i>=0; i--){
+    const o = obstacles[i];
+    o.x -= o.speed * dt;
+
+    // Near-miss window: obstacle center passes player
+    if(!o.nearMissed && !o.passed){
+      const dist = Math.abs(o.x - player.x);
+      if(dist < 30) o.nearMissing = true;
+      else if(o.nearMissing){ o.nearMissing = false; o.nearMissed = true; }
+    }
+
+    // Passed?
+    if(!o.passed && o.x + o.w/2 < player.x - player.w/2){
+      o.passed = true;
+      // Did player survive this obstacle?
+      // We score on pass
+      const isCorrectLane = (o.lane !== player.lane); // blocked lane != player lane = safe
+      // (collision check handles death; if we get here player survived)
+      streak++;
+      updateMultiplier();
+      let pts = 10;
+      if(cleanPassTimer > 45) pts += 5;   // clean bonus
+      if(o.nearMissing || (Math.abs(o.x+o.w/2 - (player.x-player.w/2)) < 12)) pts += 8; // near-miss bonus
+      addScore(pts, "+"+pts, player.x+40, player.y);
+      spawnParticles(player.x+30, player.y, 10, hue, 3.5, 28);
+    }
+
+    // Off-screen
+    if(o.x + o.w < -20) obstacles.splice(i,1);
+
+    // Collision with player
+    if(player.alive && aabb(player.x, player.y, player.w-4, player.h-4,
+                             o.x, o.y, o.w, o.h)){
+      die();
+      return;
+    }
+  }
+
+  updateParticles();
+
+  // Wall collision
+  if(player.alive){
+    if(player.y - player.h/2 < CORRIDOR_TOP + 2 || player.y + player.h/2 > CORRIDOR_BOTTOM - 2){
+      die();
+    }
+  }
+
+  // Gameover delay
+  if(!player.alive){
+    gameoverDelay--;
+    if(gameoverDelay <= 0) state = STATE.GAMEOVER;
+  }
+}
+
+function die(){
+  if(!player.alive) return;
+  player.alive = false;
+  gameoverDelay = 80;
+  shakeFrames = 30; shakeMag = 8;
+  spawnParticles(player.x, player.y, 40, 0, 6, 50);
+  // Save high score
+  const finalScore = Math.round(score);
+  if(finalScore > highScore){
+    highScore = finalScore;
+    localStorage.setItem("retroPlummet_hs", highScore);
+  }
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────
+function draw(){
+  // Shake offset
+  let sx=0, sy=0;
+  if(shakeFrames > 0){
+    sx = (Math.random()-0.5)*shakeMag;
+    sy = (Math.random()-0.5)*shakeMag;
+  }
+  ctx.save();
+  ctx.translate(sx,sy);
+
+  drawBackground();
+  drawCorridor();
+  drawWarnings();
+  drawObstacles();
+  drawPlayer();
+  drawParticles();
+  drawUI();
+  drawScanlines();
+
+  if(state === STATE.START)    drawStart();
+  if(state === STATE.GAMEOVER) drawGameover();
+
+  ctx.restore();
+}
+
+function drawBackground(){
+  // Dark gradient with hue accent
+  const bg = ctx.createLinearGradient(0,0,0,DESIGN_H);
+  bg.addColorStop(0, `hsl(${hue},30%,6%)`);
+  bg.addColorStop(1, `hsl(${(hue+60)%360},25%,4%)`);
+  ctx.fillStyle = bg;
+  ctx.fillRect(0,0,DESIGN_W,DESIGN_H);
+}
+
+function drawCorridor(){
+  // Corridor fill
+  ctx.fillStyle = `hsl(${hue},18%,10%)`;
+  ctx.fillRect(0, CORRIDOR_TOP, DESIGN_W, CORRIDOR_H);
+
+  // Lane divider (center line)
+  ctx.save();
+  ctx.setLineDash([10,8]);
+  ctx.strokeStyle = `hsla(${hue},60%,50%,0.18)`;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(0, CORRIDOR_TOP + LANE_H);
+  ctx.lineTo(DESIGN_W, CORRIDOR_TOP + LANE_H);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // Top wall
+  const wallGrad1 = ctx.createLinearGradient(0, CORRIDOR_TOP-18, 0, CORRIDOR_TOP+4);
+  wallGrad1.addColorStop(0, `hsl(${hue},60%,5%)`);
+  wallGrad1.addColorStop(1, `hsl(${hue},80%,45%)`);
+  ctx.fillStyle = wallGrad1;
+  ctx.fillRect(0, CORRIDOR_TOP-18, DESIGN_W, 22);
+
+  // Bottom wall
+  const wallGrad2 = ctx.createLinearGradient(0, CORRIDOR_BOTTOM-4, 0, CORRIDOR_BOTTOM+18);
+  wallGrad2.addColorStop(0, `hsl(${hue},80%,45%)`);
+  wallGrad2.addColorStop(1, `hsl(${hue},60%,5%)`);
+  ctx.fillStyle = wallGrad2;
+  ctx.fillRect(0, CORRIDOR_BOTTOM-4, DESIGN_W, 22);
+
+  // Neon edge glow top
+  ctx.shadowBlur = 12; ctx.shadowColor = `hsl(${hue},100%,60%)`;
+  ctx.strokeStyle = `hsl(${hue},100%,65%)`;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0,CORRIDOR_TOP); ctx.lineTo(DESIGN_W,CORRIDOR_TOP);
+  ctx.stroke();
+  // Neon edge glow bottom
+  ctx.beginPath();
+  ctx.moveTo(0,CORRIDOR_BOTTOM); ctx.lineTo(DESIGN_W,CORRIDOR_BOTTOM);
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+}
+
+function drawWarnings(){
+  for(const w of pendingWarnings){
+    if(w.fired) continue;
+    const alpha = 0.3 + 0.5*Math.abs(Math.sin(w.timer*0.25));
+    const laneY = w.lane===0 ? CEILING_LANE_Y : FLOOR_LANE_Y;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = `hsl(${(hue+160)%360},100%,60%)`;
+    // Flash bar at right edge
+    const warnW = 18;
+    ctx.fillRect(DESIGN_W - warnW - 4, laneY - LANE_H/2 + 4, warnW, LANE_H - 8);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawObstacles(){
+  for(const o of obstacles){
+    const laneTop = o.lane===0 ? CORRIDOR_TOP : CORRIDOR_TOP + LANE_H;
+    const isGate  = o.type==="gate";
+    const oh = isGate ? OBS_H_GATE : OBS_H_SWEEP;
+    const ow = o.w;
+
+    // Glow
+    ctx.shadowBlur = 16;
+    ctx.shadowColor = isGate ? `hsl(${(o.hue+160)%360},100%,60%)` : `hsl(${(o.hue+200)%360},100%,55%)`;
+
+    // Body
+    const obsGrad = ctx.createLinearGradient(o.x-ow/2, 0, o.x+ow/2, 0);
+    if(isGate){
+      obsGrad.addColorStop(0, `hsl(${(o.hue+160)%360},90%,45%)`);
+      obsGrad.addColorStop(1, `hsl(${(o.hue+180)%360},100%,60%)`);
+    } else {
+      obsGrad.addColorStop(0, `hsl(${(o.hue+200)%360},80%,40%)`);
+      obsGrad.addColorStop(1, `hsl(${(o.hue+220)%360},100%,55%)`);
+    }
+    ctx.fillStyle = obsGrad;
+
+    // Draw: full lane rectangle
+    const rx = o.x - ow/2;
+    const ry = laneTop + (LANE_H - oh)/2;
+    roundRect(ctx, rx, ry, ow, oh, 4);
+    ctx.fill();
+
+    // Outline
+    ctx.strokeStyle = `hsla(255,100%,90%,0.6)`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+
+    // Gate icon: an arrow/opening indicator
+    if(isGate){
+      // arrow pointing inward
+      ctx.fillStyle = `hsla(255,100%,95%,0.85)`;
+      ctx.font = "bold 13px 'Courier New'";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("✕", o.x, o.y);
+    }
+  }
+}
+
+function drawPlayer(){
+  if(!player.alive && Math.floor(Date.now()/80) % 2 === 0) return;
+
+  const px = player.x;
+  const py = player.y;
+  const pw = player.w;
+  const ph = player.h;
+
+  // Shadow/trail
+  ctx.globalAlpha = 0.18;
+  ctx.fillStyle = `hsl(${hue},100%,70%)`;
+  roundRect(ctx, px - pw/2 - 6, py - ph/2, pw+4, ph, 8);
+  ctx.fill();
+  ctx.globalAlpha = 1;
+
+  // Body glow
+  ctx.shadowBlur = 20;
+  ctx.shadowColor = `hsl(${hue},100%,70%)`;
+
+  // Body gradient
+  const pGrad = ctx.createLinearGradient(px-pw/2, py-ph/2, px+pw/2, py+ph/2);
+  pGrad.addColorStop(0, `hsl(${hue},90%,70%)`);
+  pGrad.addColorStop(1, `hsl(${(hue+40)%360},100%,55%)`);
+  ctx.fillStyle = pGrad;
+  roundRect(ctx, px - pw/2, py - ph/2, pw, ph, 8);
+  ctx.fill();
+
+  // Outline
+  ctx.strokeStyle = `hsl(255,100%,95%)`;
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Eye dot
+  ctx.fillStyle = "#fff";
+  ctx.shadowBlur = 0;
+  ctx.beginPath();
+  const eyeY = player.lane===0 ? py + ph*0.2 : py - ph*0.2;
+  ctx.arc(px + pw*0.15, eyeY, 4, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = "#000";
+  ctx.beginPath();
+  ctx.arc(px + pw*0.2, eyeY, 2, 0, Math.PI*2);
+  ctx.fill();
+
+  ctx.shadowBlur = 0;
+}
+
+function drawUI(){
+  if(state !== STATE.PLAYING) return;
+
+  // Score
+  const sc = Math.round(displayScore);
+  ctx.fillStyle = `hsl(${hue},90%,80%)`;
+  ctx.font = "bold 32px 'Courier New'";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "top";
+  ctx.shadowBlur = 8; ctx.shadowColor = `hsl(${hue},100%,60%)`;
+  ctx.fillText(sc, DESIGN_W/2, 18);
+  ctx.shadowBlur = 0;
+
+  // Multiplier
+  if(multiplier > 1){
+    ctx.fillStyle = `hsl(${(hue+60)%360},100%,70%)`;
+    ctx.font = "bold 18px 'Courier New'";
+    ctx.fillText(`×${multiplier}`, DESIGN_W/2, 55);
+  }
+
+  // Streak bar
+  const barW = 180, barH = 8;
+  const bx = DESIGN_W/2 - barW/2;
+  const by = 76;
+  ctx.fillStyle = "rgba(255,255,255,0.08)";
+  roundRect(ctx, bx, by, barW, barH, 4); ctx.fill();
+  const streakPct = (streak%5)/5;
+  if(streak > 0){
+    const streakGrad = ctx.createLinearGradient(bx, 0, bx+barW, 0);
+    streakGrad.addColorStop(0, `hsl(${hue},80%,50%)`);
+    streakGrad.addColorStop(1, `hsl(${(hue+80)%360},100%,65%)`);
+    ctx.fillStyle = streakGrad;
+    roundRect(ctx, bx, by, barW*streakPct + (streak%5===0&&streak>0?barW:0), barH, 4);
+    ctx.fill();
+  }
+
+  // Combo flash
+  if(comboFlashTimer > 0){
+    comboFlashTimer--;
+    const alpha = comboFlashTimer/40;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = `hsl(${(hue+90)%360},100%,70%)`;
+    ctx.font = "bold 20px 'Courier New'";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "top";
+    ctx.fillText(`+${multiplier===1?"":multiplier+"× "}${Math.round(score/10)*10}`, DESIGN_W-18, 18);
+    ctx.globalAlpha = 1;
+    ctx.textAlign = "center";
+  }
+}
+
+function drawScanlines(){
+  ctx.globalAlpha = 0.045;
+  ctx.fillStyle = "#000";
+  for(let y=0; y<DESIGN_H; y+=3){
+    ctx.fillRect(0,y,DESIGN_W,1);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawStart(){
+  // Overlay
+  ctx.fillStyle = "rgba(0,0,10,0.65)";
+  ctx.fillRect(0,0,DESIGN_W,DESIGN_H);
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  // Title
+  ctx.shadowBlur = 20; ctx.shadowColor = `hsl(${hue},100%,60%)`;
+  ctx.fillStyle = `hsl(${hue},90%,75%)`;
+  ctx.font = "bold 52px 'Courier New'";
+  ctx.fillText("RETRO", DESIGN_W/2, DESIGN_H/2 - 90);
+  ctx.fillText("PLUMMET", DESIGN_W/2, DESIGN_H/2 - 36);
+
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = `hsl(${(hue+60)%360},80%,70%)`;
+  ctx.font = "16px 'Courier New'";
+  ctx.fillText("FLIP LANES TO SURVIVE", DESIGN_W/2, DESIGN_H/2 + 14);
+
+  // Blink tap prompt
+  if(Math.floor(Date.now()/500)%2===0){
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 20px 'Courier New'";
+    ctx.fillText("TAP TO START", DESIGN_W/2, DESIGN_H/2 + 60);
+  }
+
+  // High score
+  if(highScore > 0){
+    ctx.fillStyle = "rgba(255,255,255,0.5)";
+    ctx.font = "14px 'Courier New'";
+    ctx.fillText(`BEST: ${highScore}`, DESIGN_W/2, DESIGN_H/2 + 100);
+  }
+
+  // Controls hint
+  ctx.fillStyle = "rgba(255,255,255,0.3)";
+  ctx.font = "12px 'Courier New'";
+  ctx.fillText("SPACE / ENTER / TAP", DESIGN_W/2, DESIGN_H - 60);
+}
+
+function drawGameover(){
+  ctx.fillStyle = "rgba(0,0,10,0.72)";
+  ctx.fillRect(0,0,DESIGN_W,DESIGN_H);
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  ctx.shadowBlur = 18; ctx.shadowColor = `hsl(0,100%,55%)`;
+  ctx.fillStyle = `hsl(0,90%,65%)`;
+  ctx.font = "bold 44px 'Courier New'";
+  ctx.fillText("GAME OVER", DESIGN_W/2, DESIGN_H/2 - 100);
+  ctx.shadowBlur = 0;
+
+  const finalScore = Math.round(score);
+  ctx.fillStyle = `hsl(${hue},90%,78%)`;
+  ctx.font = "bold 36px 'Courier New'";
+  ctx.fillText(finalScore, DESIGN_W/2, DESIGN_H/2 - 44);
+
+  ctx.fillStyle = "rgba(255,255,255,0.5)";
+  ctx.font = "14px 'Courier New'";
+  ctx.fillText(`BEST: ${highScore}`, DESIGN_W/2, DESIGN_H/2 - 4);
+
+  if(finalScore >= highScore && finalScore > 0){
+    ctx.fillStyle = `hsl(50,100%,70%)`;
+    ctx.font = "bold 16px 'Courier New'";
+    ctx.fillText("NEW HIGH SCORE!", DESIGN_W/2, DESIGN_H/2 + 28);
+  }
+
+  // Restart prompt
+  if(Math.floor(Date.now()/500)%2===0){
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 20px 'Courier New'";
+    ctx.fillText("TAP TO RETRY", DESIGN_W/2, DESIGN_H/2 + 70);
+  }
+
+  // Share button
+  drawShareButton();
+}
+
+let shareBtn = {x: DESIGN_W/2 - 90, y: DESIGN_H/2 + 106, w: 180, h: 38};
+
+function drawShareButton(){
+  const b = shareBtn;
+  ctx.shadowBlur = 10; ctx.shadowColor = `hsl(${hue},100%,60%)`;
+  ctx.fillStyle = `hsl(${hue},70%,30%)`;
+  roundRect(ctx, b.x, b.y, b.w, b.h, 8); ctx.fill();
+  ctx.strokeStyle = `hsl(${hue},100%,65%)`;
+  ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.fillStyle = `hsl(${hue},90%,80%)`;
+  ctx.font = "bold 14px 'Courier New'";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText("⬆ CHALLENGE A FRIEND", b.x+b.w/2, b.y+b.h/2);
+}
+
+function hitShareBtn(cx, cy){
+  const b = shareBtn;
+  return cx>=b.x && cx<=b.x+b.w && cy>=b.y && cy<=b.y+b.h;
+}
+
+function doShare(){
+  const finalScore = Math.round(score);
+  const text = `I scored ${finalScore} in Retro Plummet. Beat me: ${GAME_URL}`;
+  if(navigator.share){
+    navigator.share({ title:"Retro Plummet", text, url:GAME_URL }).catch(()=>{});
+  } else {
+    navigator.clipboard.writeText(text).then(()=>{
+      alert("Copied to clipboard!\n"+text);
+    }).catch(()=>{ prompt("Copy this:", text); });
+  }
+}
+
+// ── Utility ────────────────────────────────────────────────────────────────
+function roundRect(ctx, x, y, w, h, r){
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.lineTo(x+w-r, y);
+  ctx.quadraticCurveTo(x+w, y, x+w, y+r);
+  ctx.lineTo(x+w, y+h-r);
+  ctx.quadraticCurveTo(x+w, y+h, x+w-r, y+h);
+  ctx.lineTo(x+r, y+h);
+  ctx.quadraticCurveTo(x, y+h, x, y+h-r);
+  ctx.lineTo(x, y+r);
+  ctx.quadraticCurveTo(x, y, x+r, y);
+  ctx.closePath();
+}
+
+// ── Input ──────────────────────────────────────────────────────────────────
+function handleInput(cx, cy){
+  // cx/cy in design coords (or -1 if keyboard)
+  if(state === STATE.START){
+    initGame();
+    state = STATE.PLAYING;
+    return;
+  }
+  if(state === STATE.GAMEOVER){
+    // Check share button
+    if(cx >= 0 && hitShareBtn(cx, cy)){
+      doShare();
+      return;
+    }
+    initGame();
+    state = STATE.PLAYING;
+    return;
+  }
+  if(state === STATE.PLAYING){
+    flip();
+  }
+}
+
+canvas.addEventListener("pointerdown", e=>{
+  e.preventDefault();
+  const rect = canvas.getBoundingClientRect();
+  const cssX = e.clientX - rect.left;
+  const cssY = e.clientY - rect.top;
+  const dx = cssX / (rect.width  / DESIGN_W);
+  const dy = cssY / (rect.height / DESIGN_H);
+  handleInput(dx, dy);
+});
+
+document.addEventListener("keydown", e=>{
+  if(e.code==="Space"||e.code==="Enter"){
+    e.preventDefault();
+    handleInput(-1,-1);
+  }
+});
+
+// ── Boot ───────────────────────────────────────────────────────────────────
+initGame();
+requestAnimationFrame(loop);
+
+})();
+</script>
+
+<p style="text-align:center;color:#333;font-size:11px;font-family:'Courier New',monospace;margin-top:6px;max-width:420px;margin-left:auto;margin-right:auto;">
+  <strong>How to play:</strong> Tap, click, or press Space/Enter to flip your character between the ceiling and floor lanes.
+  Dodge neon obstacles moving toward you. Pass through the open lane of each gate to score points.
+  Build streaks for score multipliers. How far can you go?
+</p>
+</body>
+</html>
